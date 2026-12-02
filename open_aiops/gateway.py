@@ -30,6 +30,7 @@ from open_aiops.events import (
     AttemptFailed,
     AttemptStarted,
     AttemptSucceeded,
+    CircuitState,
     EventDispatcher,
     FallbackTriggered,
     RequestCompleted,
@@ -60,7 +61,6 @@ from open_aiops.providers.base import (
 )
 from open_aiops.providers.errors import (
     ProviderError,
-    ProviderTimeout,
     ProviderUnavailable,
 )
 
@@ -144,12 +144,19 @@ class Gateway:
         self.providers: dict[str, Provider | ProviderCallable] = dict(providers or {})
         self.dispatcher = dispatcher or EventDispatcher()
         self.pricing = pricing or PricingRegistry(router.providers)
+        router_breakers = getattr(router, "circuit_breakers", None)
+        if (
+            circuit_breakers is not None
+            and router_breakers is not None
+            and router_breakers is not circuit_breakers
+        ):
+            raise ValueError(
+                "Router and Gateway must share a single CircuitBreakerRegistry"
+            )
         self.circuit_breakers = (
-            circuit_breakers
-            if circuit_breakers is not None
-            else getattr(router, "circuit_breakers", None)
+            circuit_breakers if circuit_breakers is not None else router_breakers
         )
-        if self.circuit_breakers is not None and getattr(router, "circuit_breakers", None) is None:
+        if self.circuit_breakers is not None and router_breakers is None:
             router.circuit_breakers = self.circuit_breakers
         self.retry_policy = retry_policy or RetryPolicy()
         self.default_timeout_ms = default_timeout_ms
@@ -191,7 +198,7 @@ class Gateway:
             NoProviderAvailable: If router rejects all providers.
             AllProvidersFailed: If every ranked provider fails transiently.
             ProviderError / Exception: If an unretryable error occurs.
-            ProviderTimeout: If request deadline is exceeded.
+            DeadlineExceeded: If request deadline is exceeded.
         """
         if isinstance(request, dict):
             req = ProviderRequest(**request)
@@ -275,7 +282,7 @@ class Gateway:
             if breaker and not breaker.before_call():
                 continue
 
-            probe_held = (breaker is not None)
+            probe_held = breaker is not None and breaker.state == CircuitState.HALF_OPEN
             try:
                 max_tries = self.retry_policy.max_attempts
                 for try_idx in range(max_tries):
@@ -360,6 +367,7 @@ class Gateway:
                     )
                     attempt_start = self._clock()
 
+                    provider_timed_out = False
                     try:
                         call_req = ProviderRequest(
                             model=provider_config.model,
@@ -372,17 +380,24 @@ class Gateway:
                         if remaining_call_s <= 0:
                             raise TimeoutError("Deadline exceeded before call dispatch")
 
-                        if hasattr(adapter, "complete"):
-                            call_coro = adapter.complete(call_req)
-                        elif callable(adapter):
-                            call_coro = adapter(call_req)
-                        else:
-                            raise ProviderError(
-                                f"Invalid provider adapter type: {type(adapter)}",
-                                provider=provider_config.name,
-                            )
+                        async def _invoke_provider() -> ProviderResponse:
+                            nonlocal provider_timed_out
+                            try:
+                                if hasattr(adapter, "complete"):
+                                    return await adapter.complete(call_req)
+                                if callable(adapter):
+                                    return await adapter(call_req)
+                                raise ProviderError(
+                                    f"Invalid provider adapter type: {type(adapter)}",
+                                    provider=provider_config.name,
+                                )
+                            except (asyncio.TimeoutError, TimeoutError):
+                                provider_timed_out = True
+                                raise
 
-                        resp = await asyncio.wait_for(call_coro, timeout=remaining_call_s)
+                        resp = await asyncio.wait_for(
+                            _invoke_provider(), timeout=remaining_call_s
+                        )
 
                         attempt_latency = max(0.0, self._clock() - attempt_start)
                         if breaker:
@@ -440,39 +455,8 @@ class Gateway:
                             cost_status=cost_status_val,
                         )
 
-                    except (asyncio.TimeoutError, TimeoutError):
-                        attempt_latency = max(0.0, self._clock() - attempt_start)
-                        if breaker:
-                            breaker.release_probe()
-                            probe_held = False
-
-                        self.dispatcher.emit(
-                            AttemptFailed(
-                                request_id=request_id,
-                                attempt_id=attempt_id,
-                                attempt_number=attempt_number,
-                                provider=provider_config.name,
-                                model=provider_config.model,
-                                error_type="DeadlineExceeded",
-                                retryable=False,
-                                failover_eligible=False,
-                                tenant_id=tenant_id,
-                            )
-                        )
-                        self.dispatcher.emit(
-                            RequestFailed(
-                                request_id=request_id,
-                                error_type="DeadlineExceeded",
-                                tenant_id=tenant_id,
-                            )
-                        )
-                        raise DeadlineExceeded(
-                            f"Gateway request deadline exceeded after {attempt_number} attempts",
-                            attempts=attempt_number,
-                        )
-
                     except asyncio.CancelledError:
-                        if breaker:
+                        if probe_held and breaker:
                             breaker.release_probe()
                             probe_held = False
 
@@ -496,6 +480,38 @@ class Gateway:
                         raise
 
                     except Exception as exc:
+                        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)) and (
+                            not provider_timed_out or self._clock() >= deadline_s
+                        ):
+                            if probe_held and breaker:
+                                breaker.release_probe()
+                                probe_held = False
+
+                            self.dispatcher.emit(
+                                AttemptFailed(
+                                    request_id=request_id,
+                                    attempt_id=attempt_id,
+                                    attempt_number=attempt_number,
+                                    provider=provider_config.name,
+                                    model=provider_config.model,
+                                    error_type="DeadlineExceeded",
+                                    retryable=False,
+                                    failover_eligible=False,
+                                    tenant_id=tenant_id,
+                                )
+                            )
+                            self.dispatcher.emit(
+                                RequestFailed(
+                                    request_id=request_id,
+                                    error_type="DeadlineExceeded",
+                                    tenant_id=tenant_id,
+                                )
+                            )
+                            raise DeadlineExceeded(
+                                f"Gateway request deadline exceeded after {attempt_number} attempts",
+                                attempts=attempt_number,
+                            ) from exc
+
                         attempt_latency = max(0.0, self._clock() - attempt_start)
                         if breaker:
                             breaker.record_outcome(exc)
@@ -544,7 +560,7 @@ class Gateway:
                                 try:
                                     await self._sleep(delay)
                                 except asyncio.CancelledError:
-                                    if breaker:
+                                    if probe_held and breaker:
                                         breaker.release_probe()
                                         probe_held = False
                                     self.dispatcher.emit(

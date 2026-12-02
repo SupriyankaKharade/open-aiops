@@ -512,24 +512,35 @@ def test_gateway_call_timeout_with_slow_provider_and_short_deadline():
 
 
 def test_gateway_probe_released_on_deadline_exceeded_inside_retry_loop():
-    """Verify probe is released if deadline expires inside the retry loop before attempt call."""
+    """Verify probe is released if deadline expires inside the retry loop after before_call() acquires it."""
     router, configs = make_router_and_providers()
     emitted: list[LifecycleEvent] = []
     dispatcher = EventDispatcher([emitted.append])
 
-    cur_time = 100.0
+    breaker_time = 100.0
     cb_reg = CircuitBreakerRegistry(
         config=CircuitBreakerConfig(failure_threshold=1, cooldown_s=10.0),
-        clock=lambda: cur_time,
+        clock=lambda: breaker_time,
     )
     breaker = cb_reg.get("cloud-primary")
     breaker.record_failure()
-    cur_time += 15.0  # past cooldown
+    breaker_time += 15.0  # past cooldown; router.decide() allows cloud-primary, before_call() acquires probe
+
+    # Scripted gateway clock:
+    # 1) 100.0 -> request_start_time (deadline_s = 101.0 for default_timeout_ms=1000.0)
+    # 2) 100.2 -> outer deadline check (< 101.0, passes into before_call())
+    # 3) 101.5 -> inner retry-loop deadline check (>= 101.0, fires after probe is held)
+    ticks = iter([100.0, 100.2, 101.5])
+    probe_held_at_in_loop_check: list[bool] = []
+    call_count = 0
 
     def clock():
-        nonlocal cur_time
-        cur_time += 5.0
-        return cur_time
+        nonlocal call_count
+        call_count += 1
+        val = next(ticks)
+        if call_count == 3:
+            probe_held_at_in_loop_check.append(breaker._half_open_probe_in_flight)
+        return val
 
     gateway = Gateway(
         router,
@@ -546,7 +557,11 @@ def test_gateway_probe_released_on_deadline_exceeded_inside_retry_loop():
     with pytest.raises(DeadlineExceeded):
         asyncio.run(gateway.complete(req, routing_request=route_req))
 
+    assert probe_held_at_in_loop_check == [True]
     assert breaker._half_open_probe_in_flight is False
+    assert "AttemptStarted" not in [e.type for e in emitted]
+    assert emitted[-1].type == "RequestFailed"
+    assert emitted[-1].error_type == "DeadlineExceeded"
     assert_well_formed(emitted)
 
 
@@ -651,23 +666,38 @@ def test_gateway_fallback_triggered_only_for_actually_tried_provider():
 
 
 def test_gateway_all_candidates_skipped_by_breakers_raises_no_provider_available():
-    """Verify NoProviderAvailable is raised (not AllProvidersFailed([])) when all candidates are skipped by breakers."""
+    """Verify NoProviderAvailable is raised (not AllProvidersFailed([])) when breakers trip after decide() and skip all candidates."""
     p1 = ProviderConfig(name="cloud-p1", model="m1", cost_per_1k_input_tokens=0.001, cost_per_1k_output_tokens=0.002, expected_latency_ms=100.0)
     router = ModelRouter([p1])
     cb_reg = CircuitBreakerRegistry(config=CircuitBreakerConfig(failure_threshold=1, cooldown_s=100.0))
-    cb_reg.get("cloud-p1").record_failure()
 
     emitted: list[LifecycleEvent] = []
-    dispatcher = EventDispatcher([emitted.append])
-    gateway = Gateway(router, circuit_breakers=cb_reg, dispatcher=dispatcher)
+
+    def trip_after_decide(event: LifecycleEvent) -> None:
+        emitted.append(event)
+        if event.type == "RoutingDecided":
+            # Simulate concurrent request tripping the breaker between decide() and before_call()
+            cb_reg.get("cloud-p1").record_failure()
+
+    dispatcher = EventDispatcher([trip_after_decide])
+    gateway = Gateway(
+        router,
+        providers={"cloud-p1": FakeProvider("cloud-p1")},
+        circuit_breakers=cb_reg,
+        dispatcher=dispatcher,
+    )
 
     req = ProviderRequest(model="m1", messages=[{"role": "user", "content": "Test"}])
 
-    with pytest.raises(NoProviderAvailable):
+    with pytest.raises(NoProviderAvailable) as exc_info:
         asyncio.run(gateway.complete(req))
 
+    assert not isinstance(exc_info.value, AllProvidersFailed)
+    routing_event = next(e for e in emitted if e.type == "RoutingDecided")
+    assert routing_event.ranked == ("cloud-p1",)
     assert emitted[-1].type == "RequestFailed"
     assert emitted[-1].error_type == "NoProviderAvailable"
+    assert_well_formed(emitted)
 
 
 def test_router_providers_property_read_only():
@@ -687,4 +717,116 @@ def test_gateway_default_rng_is_random():
     router = ModelRouter([p1])
     gateway = Gateway(router)
     assert gateway._rng is random.random
+
+
+def test_gateway_provider_timeout_fails_over_when_budget_remains():
+    """Verify builtin TimeoutError from a provider fails over when gateway deadline budget remains."""
+    router, configs = make_router_and_providers()
+    emitted: list[LifecycleEvent] = []
+    dispatcher = EventDispatcher([emitted.append])
+
+    fake_p1 = FakeProvider(
+        "cloud-primary",
+        responses=[TimeoutError("socket read timed out")],
+    )
+    fake_p2 = FakeProvider("cloud-fallback", default_text="Fallback after socket timeout")
+
+    gateway = Gateway(
+        router,
+        providers={"cloud-primary": fake_p1, "cloud-fallback": fake_p2},
+        dispatcher=dispatcher,
+        default_timeout_ms=30000.0,
+    )
+
+    req = ProviderRequest(model="gpt-4o", messages=[{"role": "user", "content": "Timeout test"}])
+    route_req = RouteRequest(input_tokens=10, max_output_tokens=10, max_latency_ms=500.0)
+
+    res = asyncio.run(gateway.complete(req, routing_request=route_req))
+    assert res.served_by == "cloud-fallback"
+    assert res.response.text == "Fallback after socket timeout"
+    assert res.attempts == 2
+
+    assert_well_formed(emitted)
+    attempt_failed = next(e for e in emitted if e.type == "AttemptFailed")
+    assert attempt_failed.error_type == "TimeoutError"
+    assert attempt_failed.failover_eligible is True
+    assert any(
+        e.type == "FallbackTriggered"
+        and e.from_provider == "cloud-primary"
+        and e.to_provider == "cloud-fallback"
+        for e in emitted
+    )
+
+
+def test_gateway_cancel_during_retry_sleep_does_not_clobber_other_probe():
+    """Verify cancelling during retry sleep emits RequestFailed(cancelled) and does not release another request's probe."""
+    router, configs = make_router_and_providers()
+    emitted: list[LifecycleEvent] = []
+    dispatcher = EventDispatcher([emitted.append])
+
+    cb_reg = CircuitBreakerRegistry(
+        config=CircuitBreakerConfig(failure_threshold=2, cooldown_s=10.0)
+    )
+    breaker = cb_reg.get("cloud-primary")
+
+    fake_p1 = FakeProvider(
+        "cloud-primary",
+        responses=[RateLimitError(retry_after_s=0.05, provider="cloud-primary")],
+    )
+
+    sleeping_event = asyncio.Event()
+
+    async def slow_sleep(delay: float) -> None:
+        # Simulate another request owning a half-open probe while this request sleeps
+        breaker._state = CircuitState.HALF_OPEN
+        breaker._half_open_probe_in_flight = True
+        sleeping_event.set()
+        await asyncio.sleep(60.0)
+
+    gateway = Gateway(
+        router,
+        providers={"cloud-primary": fake_p1},
+        dispatcher=dispatcher,
+        circuit_breakers=cb_reg,
+        retry_policy=RetryPolicy(max_attempts=2, base_delay_s=0.05, max_delay_s=1.0),
+        sleep=slow_sleep,
+    )
+
+    req = ProviderRequest(model="gpt-4o", messages=[{"role": "user", "content": "Cancel sleep"}])
+    route_req = RouteRequest(input_tokens=10, max_output_tokens=10, max_latency_ms=300.0)
+
+    async def run_and_cancel():
+        task = asyncio.create_task(gateway.complete(req, routing_request=route_req))
+        await sleeping_event.wait()
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+
+    asyncio.run(run_and_cancel())
+
+    # The other request's half-open probe must NOT have been cleared
+    assert breaker._half_open_probe_in_flight is True
+
+    assert_well_formed(emitted)
+    types = [e.type for e in emitted]
+    assert types == [
+        "RequestStarted",
+        "RoutingDecided",
+        "AttemptStarted",
+        "AttemptFailed",
+        "RetryScheduled",
+        "RequestFailed",
+    ]
+    assert emitted[-1].error_type == "cancelled"
+
+
+def test_gateway_divergent_circuit_breaker_registries_rejected():
+    """Verify Gateway rejects a different CircuitBreakerRegistry than the router already holds."""
+    p1 = ProviderConfig(name="p1", model="m1", cost_per_1k_input_tokens=0.001, cost_per_1k_output_tokens=0.002, expected_latency_ms=100.0)
+    reg_a = CircuitBreakerRegistry()
+    reg_b = CircuitBreakerRegistry()
+    router = ModelRouter([p1], circuit_breakers=reg_a)
+
+    with pytest.raises(ValueError, match="share a single CircuitBreakerRegistry"):
+        Gateway(router, circuit_breakers=reg_b)
 
