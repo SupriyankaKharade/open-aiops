@@ -61,6 +61,20 @@ class ModelRouter:
         self._overloaded: set[str] = set()
         self._circuit_breakers = circuit_breakers
 
+    @property
+    def providers(self) -> list[ProviderConfig]:
+        """Read-only list of configured providers."""
+        return list(self._providers)
+
+    @property
+    def circuit_breakers(self) -> CircuitBreakerRegistry | None:
+        """Circuit breaker registry configured for health checks."""
+        return self._circuit_breakers
+
+    @circuit_breakers.setter
+    def circuit_breakers(self, value: CircuitBreakerRegistry | None) -> None:
+        self._circuit_breakers = value
+
     def mark_overloaded(self, name: str) -> None:
         self._check_known(name)
         self._overloaded.add(name)
