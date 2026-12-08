@@ -346,7 +346,7 @@ def run_demo() -> Dict[str, Any]:
         )
         total_tokens += span_tokens
         span_cost = attrs.get("openaiops.cost.total")
-        if span_cost is not None:
+        if span_cost is not None and span.name == "open_aiops.attempt":
             total_cost += float(span_cost)
         model = attrs.get("gen_ai.request.model", "n/a")
         provider = attrs.get("gen_ai.provider.name", "gateway")
@@ -359,7 +359,7 @@ def run_demo() -> Dict[str, Any]:
     print("\n" + "-" * 75)
     print("  Prometheus Metrics Verification (via MetricsSubscriber):")
     print(f"  - Requests recorded: {len(results)} successful completions")
-    print(f"  - Total calculated cost across demo: ${total_cost:.5f}")
+    print(f"  - Total calculated cost across demo (attempt spans): ${total_cost:.5f}")
 
     # 9. Architectural Invariant Checks (§6 & §7.2)
     print("\n" + "-" * 75)

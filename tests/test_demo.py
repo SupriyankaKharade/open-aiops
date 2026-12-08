@@ -77,4 +77,4 @@ def test_run_demo_executes_successfully():
     assert summary["requests_processed"] == 3
     assert summary["spans_recorded"] == 9  # 3 request spans + 6 attempt spans (1 + 1 + 3 retries + 1 fallback)
     assert summary["total_tokens"] > 0
-    assert summary["total_cost"] > 0
+    assert summary["total_cost"] == pytest.approx(0.01598, abs=1e-6)
